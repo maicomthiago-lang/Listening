@@ -2,7 +2,12 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 import json, os
 
-PATH = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "ouvetag" / "config.json"
+if os.getenv("OUVETAG_CONFIG_FILE"):
+    PATH = Path(os.environ["OUVETAG_CONFIG_FILE"])
+elif os.getenv("VERCEL"):
+    PATH = Path("/tmp/ouvetag/config.json")
+else:
+    PATH = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "ouvetag" / "config.json"
 
 
 @dataclass

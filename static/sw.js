@@ -1,6 +1,8 @@
-const CACHE_NAME = "ouvetag-shell-v1";
+const CACHE_NAME = "ouvetag-shell-v2";
 const APP_SHELL = [
   "/",
+  "/app.js",
+  "/js/storage.js",
   "/manifest.webmanifest",
   "/static/icons/icon.svg",
   "/static/icons/icon-192.png",

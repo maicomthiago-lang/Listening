@@ -1,8 +1,9 @@
-import asyncio, csv, io, json, tempfile, subprocess
+import asyncio, csv, io, json, os, tempfile, subprocess, wave
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -30,7 +31,14 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://localhost", "capacitor://localhost"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/js", StaticFiles(directory="static/js"), name="client-js")
 
 
 async def emit(event, **payload):
@@ -59,7 +67,7 @@ async def handle_match(m, trigger):
                     "trigger": trigger})
     await emit("candidate", **payload)
 
-    if trigger == "manual" or settings.auto_save:
+    if (trigger == "manual" or settings.auto_save) and not os.getenv("VERCEL"):
         await queue_download(cid)
     if settings.auto_youtube and settings.auto_playlist:
         await asyncio.to_thread(safe_playlist, m.title, m.artist)
@@ -121,6 +129,11 @@ def index():
     return FileResponse("static/index.html")
 
 
+@app.get("/app.js", include_in_schema=False)
+def client_script():
+    return FileResponse("static/app.js", media_type="application/javascript")
+
+
 @app.get("/manifest.webmanifest", include_in_schema=False)
 def pwa_manifest():
     return FileResponse("static/manifest.webmanifest", media_type="application/manifest+json")
@@ -136,6 +149,16 @@ def service_worker():
 @app.get("/api/settings")
 def get_settings():
     return settings.__dict__
+
+
+@app.get("/api/capabilities")
+def capabilities():
+    on_vercel = bool(os.getenv("VERCEL"))
+    return {
+        "downloads": not on_vercel,
+        "folder_picker": not on_vercel,
+        "local_audio_capture": not on_vercel,
+    }
 
 
 @app.post("/api/settings")
@@ -171,14 +194,22 @@ async def set_mode(mode: str):
     if mode not in ("ondemand", "continuous"):
         raise HTTPException(400)
     settings.mode = mode
+    try:
+        capture.start() if mode == "continuous" else capture.stop()
+    except RuntimeError as exc:
+        settings.mode = "ondemand"
+        settings.save()
+        raise HTTPException(503, str(exc)) from exc
     settings.save()
-    capture.start() if mode == "continuous" else capture.stop()
     return {"mode": mode}
 
 
 @app.post("/api/listen")
 async def listen():
-    capture.start()
+    try:
+        capture.start()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     await asyncio.sleep(settings.segment_seconds)
     wav = capture.grab_wav()
     if not wav:
@@ -194,22 +225,47 @@ async def listen():
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
-    suffix = Path(file.filename or "audio").suffix or ".bin"
-    raw = Path(tempfile.mkstemp(suffix=suffix)[1])
-    raw.write_bytes(await file.read())
+    suffix = Path(file.filename or "audio").suffix.lower() or ".bin"
+    fd, raw_name = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    raw = Path(raw_name)
     wav = raw.with_suffix(".16k.wav")
     try:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw),
-                        "-t", "20", "-ac", "1", "-ar", "16000", str(wav)], check=True)
-    except subprocess.CalledProcessError:
-        raise HTTPException(400, "Formato de áudio não suportado")
-    cid = await identify_wav(str(wav), "upload")
-    if not cid:
-        return {"id": None}
-    payload = library.as_dict(library.get(cid))
-    payload.update({"format": settings.format, "quality": settings.quality,
-                    "auto": settings.auto_save})
-    return payload
+        raw.write_bytes(await file.read())
+        already_compatible = False
+        if suffix == ".wav":
+            try:
+                with wave.open(str(raw), "rb") as audio:
+                    already_compatible = (
+                        audio.getnchannels() == 1
+                        and audio.getsampwidth() == 2
+                        and audio.getframerate() == 16000
+                    )
+            except (wave.Error, EOFError):
+                pass
+
+        if already_compatible:
+            wav = raw
+        else:
+            try:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw),
+                                "-t", "20", "-ac", "1", "-ar", "16000", str(wav)], check=True)
+            except FileNotFoundError as exc:
+                raise HTTPException(503, "Conversão de áudio indisponível; envie WAV mono de 16 kHz.") from exc
+            except subprocess.CalledProcessError as exc:
+                raise HTTPException(400, "Formato de áudio não suportado") from exc
+
+        cid = await identify_wav(str(wav), "upload")
+        if not cid:
+            return {"id": None}
+        payload = library.as_dict(library.get(cid))
+        payload.update({"format": settings.format, "quality": settings.quality,
+                        "auto": settings.auto_save})
+        return payload
+    finally:
+        raw.unlink(missing_ok=True)
+        if wav != raw:
+            wav.unlink(missing_ok=True)
 
 
 @app.get("/api/history")
@@ -225,6 +281,8 @@ def clear_history():
 
 @app.post("/api/history/{cid}/download")
 async def download_one(cid: int):
+    if os.getenv("VERCEL"):
+        raise HTTPException(503, "Downloads precisam de um servidor com armazenamento persistente.")
     if not library.get(cid):
         raise HTTPException(404)
     asyncio.create_task(queue_download(cid))

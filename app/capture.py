@@ -1,6 +1,5 @@
 import collections, platform, subprocess, tempfile, wave
 import numpy as np
-import sounddevice as sd
 
 
 class Capture:
@@ -16,7 +15,17 @@ class Capture:
     def _cb(self, indata, frames, t, status):
         self.buf.extend(indata[:, 0].astype(np.float32).copy())
 
-    def _device(self):
+    @staticmethod
+    def _sounddevice():
+        try:
+            import sounddevice as sd
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                "Local audio capture is unavailable on this server; use the device microphone."
+            ) from exc
+        return sd
+
+    def _device(self, sd):
         if self.s.device:
             return self.s.device
         sysname = platform.system()
@@ -33,7 +42,8 @@ class Capture:
     def start(self):
         if self.stream:
             return
-        self.stream = sd.InputStream(device=self._device(), channels=1,
+        sd = self._sounddevice()
+        self.stream = sd.InputStream(device=self._device(sd), channels=1,
                                      samplerate=self.sr, callback=self._cb)
         self.stream.start()
 
