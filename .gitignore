@@ -1,0 +1,7 @@
+.venv*/
+__pycache__/
+*.pyc
+ouvetag.db
+yt_token.json
+OuveTag.zip
+static/workspace.code-workspace
