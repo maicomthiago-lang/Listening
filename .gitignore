@@ -1,4 +1,10 @@
 .venv*/
+node_modules/
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
 __pycache__/
 *.pyc
 ouvetag.db
